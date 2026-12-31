@@ -59,6 +59,30 @@ impl<'a> Decompiler<'a> {
         self.write_class(class).map(Some)
     }
 
+    /// Emit only the class header, fields, and method signatures without
+    /// lowering or decompiling any method bodies.
+    pub fn decompile_class_skeleton(&self, dalvik_class: &str) -> Result<Option<SourceOutput>> {
+        let Some(class) = self.dex.class(dalvik_class) else {
+            return Ok(None);
+        };
+        self.write_class_into(SourceOutput::default(), class, None, true)
+            .map(Some)
+    }
+
+    /// Decompile only the methods whose simple name matches an entry in
+    /// `method_names` (or constructor class name / `<init>` / `<clinit>`).
+    pub fn decompile_class_methods(
+        &self,
+        dalvik_class: &str,
+        method_names: &[&str],
+    ) -> Result<Option<SourceOutput>> {
+        let Some(class) = self.dex.class(dalvik_class) else {
+            return Ok(None);
+        };
+        self.write_class_into(SourceOutput::default(), class, Some(method_names), false)
+            .map(Some)
+    }
+
     pub fn decompile_all(&self) -> Result<Vec<(String, SourceOutput)>> {
         self.dex
             .classes()
@@ -192,13 +216,15 @@ impl<'a> Decompiler<'a> {
     }
 
     fn write_class(&self, class: &ClassDef) -> Result<SourceOutput> {
-        self.write_class_into(SourceOutput::default(), class)
+        self.write_class_into(SourceOutput::default(), class, None, false)
     }
 
     fn write_class_into(
         &self,
         mut output: SourceOutput,
         class: &ClassDef,
+        method_filter: Option<&[&str]>,
+        skeleton: bool,
     ) -> Result<SourceOutput> {
         let descriptor = self.dex.class_descriptor(class)?;
         let (package, name) = class_parts(descriptor);
@@ -244,9 +270,11 @@ impl<'a> Decompiler<'a> {
             if let Some((_, Some(ref generic_super), _)) = class_signature {
                 output.source.push_str(generic_super);
             } else {
-                output
-                    .source
-                    .push_str(&superclass[1..superclass.len() - 1].replace('/', "."));
+                let raw = superclass
+                    .strip_prefix('L')
+                    .and_then(|s| s.strip_suffix(';'))
+                    .unwrap_or(superclass);
+                output.source.push_str(&raw.replace('/', "."));
             }
         }
         let interfaces = self.dex.class_interfaces(class)?;
@@ -262,9 +290,11 @@ impl<'a> Decompiler<'a> {
                 {
                     output.source.push_str(generic_iface);
                 } else {
-                    output
-                        .source
-                        .push_str(&interface[1..interface.len() - 1].replace('/', "."));
+                    let raw = interface
+                        .strip_prefix('L')
+                        .and_then(|s| s.strip_suffix(';'))
+                        .unwrap_or(interface);
+                    output.source.push_str(&raw.replace('/', "."));
                 }
             }
         }
@@ -300,12 +330,22 @@ impl<'a> Decompiler<'a> {
             None
         };
         for method in class.methods() {
+            if let Some(names) = method_filter {
+                let resolved = self.dex.method(method.method_idx)?;
+                let matched = names.iter().any(|wanted| {
+                    *wanted == resolved.name
+                        || (*wanted == name && resolved.name == "<init>")
+                });
+                if !matched {
+                    continue;
+                }
+            }
             if (method.access_flags & 0x1040 != 0)
                 && let Ok(resolved) = self.dex.method(method.method_idx)
             {
                 synthetic_members.insert((
                     MemberKind::Method,
-                     descriptor.to_owned(),
+                    descriptor.to_owned(),
                     resolved.name.to_owned(),
                     resolved.descriptor.to_owned(),
                 ));
@@ -315,7 +355,7 @@ impl<'a> Decompiler<'a> {
                 .and_then(|annotations| annotations.get(&method.method_idx))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            output = self.write_method(output, descriptor, &name, method, annotations)?;
+            output = self.write_method(output, descriptor, &name, method, annotations, skeleton)?;
         }
         if !synthetic_members.is_empty() {
             for r in &mut output.member_references {
@@ -387,6 +427,7 @@ impl<'a> Decompiler<'a> {
         class_name: &str,
         method: &EncodedMethod,
         annotations: &[EncodedAnnotation],
+        skeleton: bool,
     ) -> Result<SourceOutput> {
         let resolved = self.dex.method(method.method_idx)?;
         if self.debug {
@@ -445,8 +486,11 @@ impl<'a> Decompiler<'a> {
             synthetic: method.access_flags & 0x1040 != 0,
         });
 
-        let lowered =
-            lower_method_with_resolved(&self.dex, method, resolved, self.include_metadata)?;
+        let lowered = if skeleton {
+            None
+        } else {
+            lower_method_with_resolved(&self.dex, method, resolved, self.include_metadata)?
+        };
         let mut graph = lowered.map(Graph::from_lowered);
         let parameter_registers = graph
             .as_ref()
@@ -933,13 +977,25 @@ fn signed_hex(value: i64) -> String {
 }
 
 fn annotation_type_name(descriptor: &str) -> String {
-    descriptor
+    let stripped = descriptor
         .strip_prefix('L')
         .and_then(|value| value.strip_suffix(';'))
         .unwrap_or(descriptor)
-        .replace('/', ".")
+        .replace('/', ".");
+    stripped
         .rsplit_once('.')
         .map(|(_, name)| name)
-        .unwrap_or(descriptor)
+        .unwrap_or(&stripped)
         .replace('$', ".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::annotation_type_name;
+
+    #[test]
+    fn annotation_type_name_strips_descriptor_for_default_package() {
+        assert_eq!(annotation_type_name("LMyAnno;"), "MyAnno");
+        assert_eq!(annotation_type_name("Lpkg/Outer$Inner;"), "Outer.Inner");
+    }
 }

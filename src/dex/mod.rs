@@ -1038,8 +1038,8 @@ fn parse_encoded_value(cursor: &mut Cursor<'_>, depth: usize) -> Result<EncodedV
         0x00 if value_arg == 0 => EncodedValue::Byte(cursor.byte()? as i8),
         0x02 if value_arg <= 1 => EncodedValue::Short(sign_extend(unsigned(cursor)?, width) as i16),
         0x03 if value_arg <= 1 => EncodedValue::Char(unsigned(cursor)? as u16),
-        0x04 if value_arg <= 3 => EncodedValue::Int(unsigned(cursor)? as i64),
-        0x06 if value_arg <= 7 => EncodedValue::Long(unsigned(cursor)? as i64),
+        0x04 if value_arg <= 3 => EncodedValue::Int(sign_extend(unsigned(cursor)?, width)),
+        0x06 if value_arg <= 7 => EncodedValue::Long(sign_extend(unsigned(cursor)?, width)),
         0x10 if value_arg <= 3 => {
             EncodedValue::Float((unsigned(cursor)? << (8 * (4 - width))) as u32)
         }
