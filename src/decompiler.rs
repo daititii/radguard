@@ -65,7 +65,7 @@ impl<'a> Decompiler<'a> {
         let Some(class) = self.dex.class(dalvik_class) else {
             return Ok(None);
         };
-        self.write_class_into(SourceOutput::default(), class, None, true)
+        self.write_class_into(SourceOutput::default(), class, None, true, true)
             .map(Some)
     }
 
@@ -76,10 +76,54 @@ impl<'a> Decompiler<'a> {
         dalvik_class: &str,
         method_names: &[&str],
     ) -> Result<Option<SourceOutput>> {
+        self.decompile_class_methods_with_options(dalvik_class, method_names, true)
+    }
+
+    /// Same as [`Self::decompile_class_methods`], with control over whether
+    /// field declarations are emitted.
+    pub fn decompile_class_methods_with_options(
+        &self,
+        dalvik_class: &str,
+        method_names: &[&str],
+        include_fields: bool,
+    ) -> Result<Option<SourceOutput>> {
         let Some(class) = self.dex.class(dalvik_class) else {
             return Ok(None);
         };
-        self.write_class_into(SourceOutput::default(), class, Some(method_names), false)
+        self.write_class_into(
+            SourceOutput::default(),
+            class,
+            Some(method_names),
+            false,
+            include_fields,
+        )
+        .map(Some)
+    }
+
+    /// Decompile a class with control over whether field declarations are emitted.
+    pub fn decompile_class_with_options(
+        &self,
+        dalvik_class: &str,
+        include_fields: bool,
+    ) -> Result<Option<SourceOutput>> {
+        let Some(class) = self.dex.class(dalvik_class) else {
+            return Ok(None);
+        };
+        self.write_class_into(SourceOutput::default(), class, None, false, include_fields)
+            .map(Some)
+    }
+
+    /// Emit only the class header and method signatures without fields or
+    /// method bodies.
+    pub fn decompile_class_skeleton_with_options(
+        &self,
+        dalvik_class: &str,
+        include_fields: bool,
+    ) -> Result<Option<SourceOutput>> {
+        let Some(class) = self.dex.class(dalvik_class) else {
+            return Ok(None);
+        };
+        self.write_class_into(SourceOutput::default(), class, None, true, include_fields)
             .map(Some)
     }
 
@@ -216,7 +260,7 @@ impl<'a> Decompiler<'a> {
     }
 
     fn write_class(&self, class: &ClassDef) -> Result<SourceOutput> {
-        self.write_class_into(SourceOutput::default(), class, None, false)
+        self.write_class_into(SourceOutput::default(), class, None, false, true)
     }
 
     fn write_class_into(
@@ -225,6 +269,7 @@ impl<'a> Decompiler<'a> {
         class: &ClassDef,
         method_filter: Option<&[&str]>,
         skeleton: bool,
+        include_fields: bool,
     ) -> Result<SourceOutput> {
         let descriptor = self.dex.class_descriptor(class)?;
         let (package, name) = class_parts(descriptor);
@@ -301,28 +346,30 @@ impl<'a> Decompiler<'a> {
         output.source.push_str(" {\n");
 
         let mut synthetic_members = std::collections::HashSet::new();
-        let field_annotations = if self.include_metadata {
-            Some(self.dex.field_annotations(class)?)
-        } else {
-            None
-        };
-        for field in class.fields() {
-            if field.access_flags & 0x1000 != 0
-                && let Ok(resolved) = self.dex.field(field.field_idx)
-            {
-                synthetic_members.insert((
-                    MemberKind::Field,
-                    resolved.class.to_owned(),
-                    resolved.name.to_owned(),
-                    resolved.ty.to_owned(),
-                ));
+        if include_fields {
+            let field_annotations = if self.include_metadata {
+                Some(self.dex.field_annotations(class)?)
+            } else {
+                None
+            };
+            for field in class.fields() {
+                if field.access_flags & 0x1000 != 0
+                    && let Ok(resolved) = self.dex.field(field.field_idx)
+                {
+                    synthetic_members.insert((
+                        MemberKind::Field,
+                        resolved.class.to_owned(),
+                        resolved.name.to_owned(),
+                        resolved.ty.to_owned(),
+                    ));
+                }
+                let annotations = field_annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get(&field.field_idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                self.write_field(&mut output, field, annotations)?;
             }
-            let annotations = field_annotations
-                .as_ref()
-                .and_then(|annotations| annotations.get(&field.field_idx))
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            self.write_field(&mut output, field, annotations)?;
         }
         let method_annotations = if self.include_metadata {
             Some(self.dex.method_annotations(class)?)
